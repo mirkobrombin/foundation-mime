@@ -1,0 +1,259 @@
+package mime
+
+import datetime
+import octets
+import std.format
+import std.fs
+
+fn listed(value String) String {
+    var out = ""
+    ParseAddresses(value).Each(fn(at usize, one Address) void capture(&out) {
+        out += "[" + one.Name + "|" + one.Mail + "]"
+    })
+    out
+}
+
+test "words" {
+    expect(DecodeWords("plain =text?=") == "plain =text?=")
+    expect(DecodeWords("=?utf-8?q?caf=C3=A9_x?= y") == "café x y")
+    expect(DecodeWords("=?ISO-8859-1?B?6Q==?=") == "é")
+    expect(DecodeWords("=?iso-8859-1*en?q?=E9?=") == "é")
+    // Blanks count between a word and plain text, but not between two words,
+    // and a letter may be cut.
+    expect(DecodeWords("=?utf-8?q?=C3?= =?utf-8?q?=A9?= a") == "é a")
+    expect(DecodeWords("=?utf-8?x?no?=") == "=?utf-8?x?no?=")
+    expect(DecodeWords("=?utf-8?q?no") == "=?utf-8?q?no")
+    expect(EncodeWords("plain") == "plain")
+    expect(EncodeWords("the café") == "=?UTF-8?Q?the_caf=C3=A9?=")
+    expect(EncodeWords("=?a") == "=?UTF-8?B?PT9h?=")
+    var long = ""
+    var left = 40
+    while left > 0 {
+        long += "日本 "
+        left -= 1
+    }
+    const made = EncodeWords(long)
+    expect(DecodeWords(made) == long)
+}
+
+test "addresses" {
+    expect(listed("a@b.example") == "[|a@b.example]")
+    expect(listed("Anna B. <a@b.example>") == "[Anna B.|a@b.example]")
+    expect(listed("\"B, Anna\" <a@b>, c@d") == "[B, Anna|a@b][|c@d]")
+    expect(listed("a@b (Anna (x) y)") == "[Anna (x) y|a@b]")
+    expect(listed("team: a@b, c@d;, e@f") == "[|a@b][|c@d][|e@f]")
+    expect(listed("=?utf-8?q?=C3=A9?= <a@b>") == "[é|a@b]")
+    expect(listed("<@x,@y:a@b>") == "[|a@b]")
+    expect(listed("\"a b\"@c.example") == "[|\"a b\"@c.example]")
+    expect(listed("nobody;") == "")
+    expect(listed("\"open <a@b>") == "")
+    expect(Named("B, \"A\"", "a@b").Text() == "\"B, \\\"A\\\"\" <a@b>")
+    expect(Named("é", "a@b").Text() == "=?UTF-8?B?w6k=?= <a@b>")
+    expect(To("a@b").Text() == "a@b")
+}
+
+test "fields" {
+    const plain = ParseField("Text/HTML; Charset=\"utf-8\" ; x=1")
+    expect(plain.Value == "text/html")
+    expect(plain.Get("charset") == "utf-8")
+    expect(plain.Get("x") == "1")
+    const quoted = ParseField("a/b; name=\"x;\\\"y\"")
+    expect(quoted.Get("name") == "x;\"y")
+    const pieces = ParseField("a/b; n*1=\"two\"; n*0*=utf-8''%C3%A9; n=old")
+    expect(pieces.Get("n") == "étwo")
+    const packed = ParseField("a/b; n=old; n*=iso-8859-1'en'%E9%20x")
+    expect(packed.Get("n") == "é x")
+    expect(packed.Parameters.Len() == 1)
+    var made = NewField("a/b")
+    made.Add("n", "é x")
+    made.Add("m", "a \"b\"")
+    expect(made.Text() == "a/b; n*=UTF-8''%C3%A9%20x; m=\"a \\\"b\\\"\"")
+    expect(ParseField(made.Text()).Get("n") == "é x")
+    expect(ParseField(";;;=;").Value == "")
+}
+
+fn textOf(data octets.Octets) String {
+    wordsOf(data)
+}
+
+test "ways to pack" {
+    const words = octets.FromText("caf=C3=A9 =\r\nx=3D  \r\n=zz=4")
+    expect(textOf(DecodeQuoted(words)) == "café x=\r\n=zz=4")
+    var long = octets.New()
+    long.Resize(200, 61)
+    long.AddText(" \r\nend\t")
+    const packed = EncodeQuoted(long)
+    expect(DecodeQuoted(packed).Equal(long))
+    const loose = octets.FromText("aGVs\r\n bG8=\r\n!")
+    expect(textOf(DecodeBase64(loose)) == "hello")
+    expect(DecodeBase64(EncodeBase64(long)).Equal(long))
+}
+
+fn show(part Part, depth u64) String {
+    var data = part.Data.Hex()
+    match part.Text() {
+        Some(words): {
+            data = octets.FromText(words).Hex()
+        }
+        None: {}
+    }
+    if !part.Parts.IsEmpty() {
+        data = ""
+    }
+    const name = octets.FromText(part.FileName()).Hex()
+    const start = "/" + format.U64(depth) + " " + part.Type()
+    var out = start + " " + name + "- " + data + "-"
+    part.Parts.Each(fn(at usize, one Part) void capture(&out, depth) {
+        out += show(one, depth + 1)
+    })
+    out
+}
+
+test "messages from others" {
+    const read = fs.ReadTextSync("testdata/messages.txt", 1048576) else {
+        panic("no messages")
+    }
+    const all = octets.FromText(read)
+    var at usize = 0
+    var count = 0
+    while at < all.Len() {
+        const line = lineAt(all, at)
+        const slash = all.Find(47, at) else {
+            panic("the line is not whole")
+        }
+        const data = octets.FromHex(wordsIn(all, at, slash)) else {
+            panic("no bytes")
+        }
+        const part = Read(data)
+        const subject = octets.FromText(part.Headers.Get("Subject")).Hex()
+        const got = "/" + subject + show(part, 0)
+        expect(got == wordsIn(all, slash, line.end))
+        at = line.next
+        count += 1
+    }
+    expect(count == 24)
+}
+
+test "messages with mistakes" {
+    const none = Read(octets.New())
+    expect(none.Type() == "text/plain")
+    expect(none.Data.IsEmpty())
+    const open = "Content-Type: multipart/mixed; boundary=x\n\n--x\n\none\n"
+    const cut = Read(octets.FromText(open + "--xy\n--x \n\ntwo"))
+    expect(cut.Parts.Len() == 2)
+    expect(cut.Find("text/plain").IsSome())
+    const odd = Read(octets.FromText("Subject: a\nno header\nbody"))
+    expect(odd.Headers.Get("subject") == "a")
+    expect(textOf(odd.Data) == "no header\nbody")
+    const old = octets.FromHex("5375626a6563743a20e90a0ae9") else {
+        panic("no bytes")
+    }
+    const latin = Read(old)
+    expect(latin.Headers.Get("Subject") == "é")
+}
+
+test "messages within messages end somewhere" {
+    var all = ""
+    var left = 200
+    while left > 0 {
+        all += "Content-Type: message/rfc822\n\n"
+        left -= 1
+    }
+    var part = Read(octets.FromText(all))
+    var depth = 0
+    while !part.Parts.IsEmpty() {
+        const next = part.Parts.Pop() else {
+            break
+        }
+        part = next
+        depth += 1
+    }
+    expect(depth == 20)
+}
+
+fn letter() Letter {
+    const stamp = datetime.ParseRFC3339("2026-12-25T10:00:00+01:00") else {
+        panic("no date")
+    }
+    var out = NewLetter(Named("Anna", "anna@example.com"), "Grüße")
+    out.To.Push(To("bert@example.com"))
+    out.Bcc.Push(To("carl@example.com"))
+    out.Bcc.Push(To("bert@example.com"))
+    out.Date = .Some(stamp)
+    out.Id = "1@example.com"
+    out
+}
+
+test "a small letter" {
+    var one = letter()
+    one.Text = "Hello\n"
+    const made = one.Write() else reason {
+        panic(reason)
+    }
+    const first = "Date: Fri, 25 Dec 2026 10:00:00 +0100\r\n"
+    const second = "From: Anna <anna@example.com>\r\nTo: bert@example.com\r\n"
+    const third = "Message-ID: <1@example.com>\r\n"
+    const fourth = "Subject: =?UTF-8?B?R3LDvMOfZQ==?=\r\n"
+    const fifth = "MIME-Version: 1.0\r\nContent-Type: text/plain; "
+    const sixth = "charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n"
+    const all = first + second + third + fourth + fifth + sixth
+    expect(textOf(made) == all + "\r\nHello\r\n")
+    const recipients = one.Recipients()
+    expect(recipients.Len() == 2)
+}
+
+test "a letter with all" {
+    var one = letter()
+    one.Text = "From here\n =_x \n日本"
+    one.Html = "<p>é</p><img src=\"cid:pic\">"
+    const data = octets.FromText("data")
+    one.Attachments.Push(NewAttachment("é.txt", "text/plain", data))
+    var picture = NewAttachment("", "image/png", data)
+    picture.Id = "pic"
+    one.Attachments.Push($picture)
+    const made = one.Write() else reason {
+        panic(reason)
+    }
+    const read = Read(made)
+    expect(read.Type() == "multipart/mixed")
+    expect(read.CountAttachments() == 1)
+    const plain = read.Find("text/plain") else {
+        panic("no words")
+    }
+    expect(plain == "From here\r\n =_x \r\n日本")
+    const html = read.Find("text/html") else {
+        panic("no page")
+    }
+    expect(html == one.Html)
+    var names = ""
+    read.EachLeaf(fn(part Part) void capture(&names) {
+        names += part.FileName() + "|" + part.Id() + ";"
+    })
+    expect(names == "|;|;|pic;é.txt|;")
+}
+
+fn faultOf(letter Letter) String {
+    match letter.Write() {
+        Ok(data): ""
+        Err(reason): reason
+    }
+}
+
+test "a letter cannot carry more than it should" {
+    var one = letter()
+    expect(faultOf(one) == "")
+    one.Subject = "a\r\nBcc: x@example.com"
+    expect(faultOf(one) == "the subject holds the end of a line")
+    one.Subject = "a"
+    one.To.Push(To("a@example.com>\r\nX: y"))
+    expect(faultOf(one) != "")
+    var two = letter()
+    two.Headers.Add("X y", "z")
+    expect(faultOf(two) == "a header holds what it must not")
+    var three = letter()
+    three.From = To("nobody")
+    expect(faultOf(three) == "an address has no @")
+    var four = letter()
+    four.Cc.Push(To("é@example.com"))
+    expect(faultOf(four) == "an address holds letters that are not ASCII")
+}

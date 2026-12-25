@@ -1,0 +1,174 @@
+package mime
+
+import octets
+import std.format
+import std.text
+import vec
+
+// The part of a letter below its headers, together with the headers that
+// describe it.
+fn bodyOf(letter Letter) octets.Octets {
+    var words = wordsPart(letter)
+    var shown = vec.New<octets.Octets>()
+    var saved = vec.New<octets.Octets>()
+    letter.Attachments.Each(
+        fn(at usize, one Attachment) void capture(&shown, &saved) {
+            if one.Id != "" {
+                shown.Push(filePart(one))
+            } else {
+                saved.Push(filePart(one))
+            }
+        }
+    )
+    if !shown.IsEmpty() {
+        words = joined("related", 2, $words, shown)
+    }
+    if !saved.IsEmpty() {
+        words = joined("mixed", 1, $words, saved)
+    }
+    words
+}
+
+fn wordsPart(letter Letter) octets.Octets {
+    const plain = textPart("text/plain", letter.Text)
+    if letter.Html == "" return plain
+    const html = textPart("text/html", letter.Html)
+    if letter.Text == "" return html
+    var others = vec.New<octets.Octets>()
+    others.Push($html)
+    joined("alternative", 3, $plain, others)
+}
+
+// Puts parts together. The mark between them holds signs that no part can
+// have, for all of them are written so that `=_` never comes in them.
+fn joined(
+    kind String,
+    number u64,
+    $first octets.Octets,
+    others vec.Vec<octets.Octets>
+) octets.Octets {
+    const sign = "=_part_" + format.U64(number)
+    var type = NewField("multipart/" + kind)
+    type.Add("boundary", sign)
+    var headers = NewHeaders()
+    headers.Add("Content-Type", type.Text())
+    var out = octets.New()
+    addHeaders(&out, headers)
+    out.AddText("--" + sign + "\r\n")
+    out.Add(first)
+    others.Each(fn(at usize, one octets.Octets) void capture(&out, sign) {
+        out.AddText("\r\n--" + sign + "\r\n")
+        out.Add(one)
+    })
+    out.AddText("\r\n--" + sign + "--\r\n")
+    out
+}
+
+fn textPart(type String, words String) octets.Octets {
+    const data = octets.FromText(words)
+    var field = NewField(type)
+    var headers = NewHeaders()
+    field.Add("charset", "utf-8")
+    headers.Add("Content-Type", field.Text())
+    var out = octets.New()
+    if isSimple(data) {
+        headers.Add("Content-Transfer-Encoding", "7bit")
+        addHeaders(&out, headers)
+        addLines(&out, data)
+        return out
+    }
+    // Many other letters are shorter in base64.
+    if countHigh(data) * 3 > data.Len() {
+        var lines = octets.New()
+        addLines(&lines, data)
+        headers.Add("Content-Transfer-Encoding", "base64")
+        addHeaders(&out, headers)
+        out.Add(EncodeBase64(lines))
+        return out
+    }
+    headers.Add("Content-Transfer-Encoding", "quoted-printable")
+    addHeaders(&out, headers)
+    out.Add(EncodeQuoted(data))
+    out
+}
+
+fn countHigh(data octets.Octets) usize {
+    var out usize = 0
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) > 127 {
+            out += 1
+        }
+        at += 1
+    }
+    out
+}
+
+// Tells that words can go as they are: short lines of ASCII, without what
+// programs on the way may change or what could be a mark between parts.
+fn isSimple(data octets.Octets) bool {
+    var at usize = 0
+    while at < data.Len() {
+        const line = lineAt(data, at)
+        if line.end - at > 78 return false
+        if !isSimpleLine(data, at, line.end) return false
+        at = line.next
+    }
+    data.FindPart(octets.FromText("=_"), 0).IsNone()
+}
+
+fn isSimpleLine(data octets.Octets, start usize, end usize) bool {
+    if end == start return true
+    // Mail stores add a sign before such a line.
+    if data.Holds(octets.FromText("From "), start) return false
+    if isBlank(data.At(end - 1)) return false
+    var at = start
+    while at < end {
+        const code = data.At(at)
+        const isPrinted = code >= 32 && code < 127
+        if !isPrinted && code != 9 return false
+        at += 1
+    }
+    true
+}
+
+// Adds words with the ends of lines that mail wants.
+fn addLines(&out octets.Octets, data octets.Octets) void {
+    var at usize = 0
+    while at < data.Len() {
+        const line = lineAt(data, at)
+        out.AddPart(data, at, line.end)
+        if line.next > line.end {
+            out.AddText("\r\n")
+        }
+        at = line.next
+    }
+}
+
+fn filePart(from Attachment) octets.Octets {
+    var place = NewField(pickText(from.Id == "", "attachment", "inline"))
+    if from.Name != "" {
+        place.Add("filename", from.Name)
+    }
+    var headers = NewHeaders()
+    headers.Add("Content-Type", typeOf(from))
+    headers.Add("Content-Disposition", place.Text())
+    if from.Id != "" {
+        headers.Add("Content-ID", "<" + from.Id + ">")
+    }
+    headers.Add("Content-Transfer-Encoding", "base64")
+    var out = octets.New()
+    addHeaders(&out, headers)
+    out.Add(EncodeBase64(from.Data))
+    out
+}
+
+fn typeOf(from Attachment) String {
+    if from.Type == "" return "application/octet-stream"
+    text.Copy(from.Type)
+}
+
+fn pickText(isFirst bool, first String, second String) String {
+    if isFirst return text.Copy(first)
+    text.Copy(second)
+}

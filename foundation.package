@@ -1,0 +1,13 @@
+format foundation.package/v1
+name mime
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+dependency basex ^0.1.0 registry foundation
+dependency charset ^0.1.0 registry foundation
+dependency datetime ^0.1.0 registry foundation
+dependency octets ^0.1.2 registry foundation
+dependency rand ^0.1.0 registry foundation
+dependency vec ^0.1.2 registry foundation

@@ -1,0 +1,228 @@
+package mime
+
+import octets
+import std.text
+import vec
+
+// Somebody who sends or gets a message.
+struct Address {
+    // Holds the name for people, or nothing.
+    Name String
+    // Holds the address, such as `anna@example.com`.
+    Mail String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Address {
+        Address { Name = text.Copy(self.Name) Mail = text.Copy(self.Mail) }
+    }
+
+    // Returns the address as a header holds it.
+    fn Text(self) String {
+        if self.Name == "" return text.Copy(self.Mail)
+        phraseOf(self.Name) + " <" + self.Mail + ">"
+    }
+}
+
+// Makes an address without a name.
+fn To(mail String) Address {
+    Address { Name = "" Mail = text.Copy(mail) }
+}
+
+// Makes an address with a name.
+fn Named(name String, mail String) Address {
+    Address { Name = text.Copy(name) Mail = text.Copy(mail) }
+}
+
+fn phraseOf(name String) String {
+    if !isPlain(name) return EncodeWords(name)
+    const data = octets.FromText(name)
+    if countOdd(data) == 0 && data.Find(46, 0).IsNone() return text.Copy(name)
+    var out = octets.FromText("\"")
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 34 || code == 92 {
+            out.Push(92)
+        }
+        out.Push(code)
+        at += 1
+    }
+    out.Push(34)
+    wordsOf(out)
+}
+
+// Reads addresses one after another.
+struct addressReader {
+    data octets.Octets
+    at usize
+    // Holds the words so far, once for people and once as they stand.
+    phrase octets.Octets
+    raw octets.Octets
+    comment String
+    mail String
+    out vec.Vec<Address>
+
+    fn flush(&self) void {
+        var mail = text.Copy(self.mail)
+        var name = wordsOf(self.phrase)
+        const isOpen = self.raw.Find(60, 0).IsSome()
+        if mail == "" && !isOpen && self.raw.Find(64, 0).IsSome() {
+            mail = wordsOf(self.raw)
+            name = ""
+        }
+        if name == "" {
+            name = text.Copy(self.comment)
+        }
+        if mail != "" {
+            self.out.Push(Address { Name = DecodeWords(name) Mail = mail })
+        }
+        self.forget()
+        self.comment = ""
+        self.mail = ""
+    }
+
+    fn forget(&self) void {
+        self.phrase.Clear()
+        self.raw.Clear()
+    }
+
+    fn add(&self, words String) void {
+        if !self.phrase.IsEmpty() {
+            self.phrase.Push(32)
+        }
+        self.phrase.AddText(words)
+    }
+
+    fn step(&self) void {
+        const code = self.data.At(self.at)
+        if isGap(code) {
+            self.at += 1
+            return
+        }
+        if code == 34 {
+            const start = self.at
+            const words = self.quoted(34)
+            self.add(words)
+            const end = self.at
+            self.raw.AddPart(self.data, start, end)
+            return
+        }
+        if code == 40 {
+            self.comment = self.quoted(41)
+            return
+        }
+        if code == 60 {
+            self.angle()
+            return
+        }
+        if code == 44 || code == 59 || code == 58 {
+            self.separate(code)
+            return
+        }
+        self.atom()
+    }
+
+    // A comma or the end of a group ends an address, and a colon the name of a
+    // group.
+    fn separate(&self, code u64) void {
+        self.at += 1
+        if code == 58 && self.mail == "" {
+            self.forget()
+            return
+        }
+        self.flush()
+    }
+
+    // Reads up to an end sign, where a backslash protects the next sign and
+    // comments may hold others.
+    fn quoted(&self, end u64) String {
+        var out = octets.New()
+        var depth = 1
+        self.at += 1
+        while self.at < self.data.Len() {
+            var code = self.data.At(self.at)
+            self.at += 1
+            if code == end {
+                depth -= 1
+                if depth == 0 break
+            }
+            if end == 41 && code == 40 {
+                depth += 1
+            }
+            if code == 92 && self.at < self.data.Len() {
+                code = self.data.At(self.at)
+                self.at += 1
+            }
+            out.Push(code)
+        }
+        wordsOf(out)
+    }
+
+    fn angle(&self) void {
+        const start = self.at + 1
+        var end = self.data.Len()
+        var at = start
+        var isQuoted = false
+        while at < end {
+            const code = self.data.At(at)
+            if code == 34 {
+                isQuoted = !isQuoted
+            }
+            if code == 62 && !isQuoted {
+                end = at
+            }
+            at += 1
+        }
+        self.at = end + 1
+        self.mail = withoutRoute(trimmed(self.data, start, end))
+    }
+
+    fn atom(&self) void {
+        const start = self.at
+        while self.at < self.data.Len() && !isSpecial(self.data.At(self.at)) {
+            self.at += 1
+        }
+        // A sign that has no meaning alone.
+        if self.at == start {
+            self.at += 1
+        }
+        const end = self.at
+        const words = wordsIn(self.data, start, end)
+        self.add(words)
+        self.raw.AddText(words)
+    }
+}
+
+// Old addresses name servers on the way, such as `@one,@two:anna@example.com`.
+fn withoutRoute(mail octets.Octets) String {
+    if mail.IsEmpty() || mail.At(0) != 64 return wordsOf(mail)
+    const sign = mail.Find(58, 0) else {
+        return wordsOf(mail)
+    }
+    wordsIn(mail, sign + 1, mail.Len())
+}
+
+fn isSpecial(code u64) bool {
+    if isGap(code) || code == 34 || code == 40 || code == 60 return true
+    code == 44 || code == 58 || code == 59
+}
+
+// Reads a list of addresses as headers hold them, with names, comments and
+// groups. What is no address is left out.
+fn ParseAddresses(value String) vec.Vec<Address> {
+    var reader = addressReader {
+        data = octets.FromText(value)
+        at = 0
+        phrase = octets.New()
+        raw = octets.New()
+        comment = ""
+        mail = ""
+        out = vec.New<Address>()
+    }
+    while reader.at < reader.data.Len() {
+        reader.step()
+    }
+    reader.flush()
+    const out = replace reader.out with vec.New<Address>()
+    out
+}

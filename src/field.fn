@@ -1,0 +1,329 @@
+package mime
+
+import octets
+import std.parse
+import std.text
+import vec
+
+// A value with settings behind it, such as `text/plain; charset=utf-8`.
+struct Field {
+    // Holds the value in small letters.
+    Value String
+    // Holds the settings, with small letters in their names.
+    Parameters vec.Vec<Header>
+
+    // Returns a setting, or nothing.
+    fn Get(self, name String) String {
+        var out = ""
+        var isFound = false
+        self.Parameters.Each(
+            fn(at usize, one Header) void capture(&out, &isFound, name) {
+                if !isFound && text.Equal(one.Name, name) {
+                    out = text.Copy(one.Value)
+                    isFound = true
+                }
+            }
+        )
+        out
+    }
+
+    // Adds a setting.
+    fn Add(&self, name String, value String) void {
+        self.Parameters.Push(Header {
+            Name = text.Copy(name)
+            Value = text.Copy(value)
+        })
+    }
+
+    // Returns the field as a header holds it.
+    fn Text(self) String {
+        var out = text.Copy(self.Value)
+        self.Parameters.Each(fn(at usize, one Header) void capture(&out) {
+            out += "; " + parameterText(one)
+        })
+        out
+    }
+}
+
+// Makes a field without settings.
+fn NewField(value String) Field {
+    Field { Value = lower(value) Parameters = vec.New<Header>() }
+}
+
+fn parameterText(one Header) String {
+    const data = octets.FromText(one.Value)
+    if !isPlain(one.Value) return one.Name + "*=UTF-8''" + percent(data)
+    if isToken(data) return one.Name + "=" + one.Value
+    var out = octets.FromText(one.Name + "=\"")
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 34 || code == 92 {
+            out.Push(92)
+        }
+        out.Push(code)
+        at += 1
+    }
+    out.Push(34)
+    wordsOf(out)
+}
+
+fn isToken(data octets.Octets) bool {
+    if data.IsEmpty() return false
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 32 || !(isSafe(code) || code == 95) return false
+        at += 1
+    }
+    true
+}
+
+fn percent(data octets.Octets) String {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code != 32 && isSafe(code) {
+            out.Push(code)
+        } else {
+            out.Push(37)
+            out.Push(signOf(code / 16))
+            out.Push(signOf(code % 16))
+        }
+        at += 1
+    }
+    wordsOf(out)
+}
+
+fn unpercent(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const byte = percentAt(data, at) else {
+            out.Push(data.At(at))
+            at += 1
+            continue
+        }
+        out.Push(byte)
+        at += 3
+    }
+    out
+}
+
+fn percentAt(data octets.Octets, at usize) Option<u64> {
+    if at + 3 > data.Len() || data.At(at) != 37 return .None
+    const high = digitOf(data.At(at + 1)) else {
+        return .None
+    }
+    const low = digitOf(data.At(at + 2)) else {
+        return .None
+    }
+    .Some(high * 16 + low)
+}
+
+// Reads a value with settings. Long values may come in numbered pieces, and
+// other letters with the name of their set, as RFC 2231 has it.
+fn ParseField(value String) Field {
+    const data = octets.FromText(value)
+    var at = signAt(data, 0, data.Len(), 59)
+    var out = NewField(wordsOf(trimmed(data, 0, at)))
+    var pieces = vec.New<piece>()
+    while at < data.Len() {
+        const next = signAt(data, at + 1, data.Len(), 59)
+        const equals = signAt(data, at + 1, next, 61)
+        // More settings than these are an attack.
+        if equals < next && pieces.Len() < 500 {
+            const name = lower(wordsOf(trimmed(data, at + 1, equals)))
+            const found = unquoted(trimmed(data, equals + 1, next))
+            pieces.Push(pieceOf(name, $found))
+        }
+        at = next
+    }
+    join(&out, pieces)
+    out
+}
+
+// Finds a sign that is not within quotes, or returns the end.
+fn signAt(
+    data octets.Octets,
+    start usize,
+    end usize,
+    sign u64
+) usize {
+    var isQuoted = false
+    var at = start
+    while at < end {
+        const code = data.At(at)
+        if code == 34 {
+            isQuoted = !isQuoted
+        }
+        if code == 92 && isQuoted {
+            at += 1
+        }
+        if code == sign && !isQuoted return at
+        at += 1
+    }
+    end
+}
+
+fn unquoted(data octets.Octets) octets.Octets {
+    if data.IsEmpty() || data.At(0) != 34 return data.Copy()
+    var out = octets.New()
+    var at usize = 1
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 34 return out
+        if code == 92 && at + 1 < data.Len() {
+            at += 1
+        }
+        out.Push(data.At(at))
+        at += 1
+    }
+    out
+}
+
+// A setting, or a piece of one.
+struct piece {
+    name String
+    // Holds the number of the piece, or nothing for a whole one.
+    number Option<u64>
+    isPacked bool
+    data octets.Octets
+}
+
+// Reads a name such as `title*1*`.
+fn pieceOf(name String, $data octets.Octets) piece {
+    const all = octets.FromText(name)
+    var end = all.Len()
+    const isPacked = end > 0 && all.At(end - 1) == 42
+    if isPacked {
+        end -= 1
+    }
+    var number Option<u64> = .None
+    const star = all.Find(42, 0) else {
+        return piece {
+            name = text.Copy(name)
+            number = .None
+            isPacked = false
+            data = data
+        }
+    }
+    if star < end {
+        number = numberOf(wordsIn(all, star + 1, end))
+        end = star
+    }
+    piece {
+        name = wordsIn(all, 0, end)
+        number = number
+        isPacked = isPacked
+        data = data
+    }
+}
+
+fn numberOf(words String) Option<u64> {
+    const out = parse.U64(words) else {
+        return .None
+    }
+    .Some(out)
+}
+
+// Puts the pieces of each setting together.
+fn join(&out Field, pieces vec.Vec<piece>) void {
+    pieces.Each(fn(at usize, one piece) void capture(&out, pieces) {
+        const isWhole = one.number.IsNone()
+        const isFirst = isNumber(one.number, 0)
+        if (isWhole || isFirst) && !hasBetter(pieces, one) {
+            out.Add(one.name, whole(pieces, one))
+        }
+    })
+}
+
+fn isNumber(number Option<u64>, wanted u64) bool {
+    match number {
+        Some(value): value == wanted
+        None: false
+    }
+}
+
+// Some send a setting twice, once for old readers. The new way counts.
+fn hasBetter(pieces vec.Vec<piece>, one piece) bool {
+    if one.isPacked || one.number.IsSome() return false
+    var out = false
+    pieces.Each(fn(at usize, other piece) void capture(&out, one) {
+        const isNew = other.isPacked || other.number.IsSome()
+        if isNew && text.Equal(other.name, one.name) {
+            out = true
+        }
+    })
+    out
+}
+
+fn whole(pieces vec.Vec<piece>, first piece) String {
+    var data = first.data.Copy()
+    var set = ""
+    if first.isPacked {
+        const found = withoutSet(data)
+        set = text.Copy(found.set)
+        data = unpercent(found.data)
+    }
+    if first.number.IsSome() {
+        addPieces(&data, pieces, first.name)
+    }
+    if !first.isPacked return DecodeWords(wordsOf(data))
+    decoded(data, set)
+}
+
+struct packed {
+    set String
+    data octets.Octets
+}
+
+// Takes `utf-8'en'` off the start.
+fn withoutSet(data octets.Octets) packed {
+    const none = packed { set = "" data = data.Copy() }
+    const first = data.Find(39, 0) else {
+        return none
+    }
+    const second = data.Find(39, first + 1) else {
+        return none
+    }
+    packed {
+        set = wordsIn(data, 0, first)
+        data = data.Part(second + 1, data.Len())
+    }
+}
+
+fn addPieces(
+    &data octets.Octets,
+    pieces vec.Vec<piece>,
+    name String
+) void {
+    var number u64 = 1
+    while addPiece(&data, pieces, name, number) {
+        number += 1
+    }
+}
+
+fn addPiece(
+    &data octets.Octets,
+    pieces vec.Vec<piece>,
+    name String,
+    number u64
+) bool {
+    var isFound = false
+    pieces.Each(
+        fn(at usize, one piece) void capture(&data, &isFound, name, number) {
+            const isIt = isNumber(one.number, number)
+            if isIt && !isFound && text.Equal(one.name, name) {
+                isFound = true
+                if one.isPacked {
+                    data.Add(unpercent(one.data))
+                } else {
+                    data.Add(one.data)
+                }
+            }
+        }
+    )
+    isFound
+}

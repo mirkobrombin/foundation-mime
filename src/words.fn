@@ -1,0 +1,249 @@
+package mime
+
+import basex
+import charset
+import octets
+import std.text
+
+// Turns the words of a header that stand for other letters, such as
+// `=?utf-8?q?caf=C3=A9?=`, into these letters. All else stays as it is.
+fn DecodeWords(value String) String {
+    const data = octets.FromText(value)
+    var out = octets.New()
+    // The bytes of words that follow each other, for a letter may be cut
+    // between two of them.
+    var held = octets.New()
+    var set = ""
+    var at usize = 0
+    while at < data.Len() {
+        const word = wordAt(data, at) else {
+            settle(&out, &held, set)
+            out.Push(data.At(at))
+            at += 1
+            continue
+        }
+        if word.set != set {
+            settle(&out, &held, set)
+            set = text.Copy(word.set)
+        }
+        held.Add(word.data)
+        at = word.end
+        // Blanks between two such words do not count.
+        const after = pastBlanks(data, at)
+        if after > at && wordAt(data, after).IsSome() {
+            at = after
+        }
+    }
+    settle(&out, &held, set)
+    wordsOf(out)
+}
+
+fn settle(&out octets.Octets, &held octets.Octets, set String) void {
+    if held.IsEmpty() return
+    out.AddText(decoded(held, set))
+    held.Clear()
+}
+
+// Reads bytes with the name of a set of characters, as well as it goes.
+fn decoded(data octets.Octets, set String) String {
+    const known = charset.Find(set) else {
+        return wordsOf(data)
+    }
+    lettersOf(data, known)
+}
+
+fn pastBlanks(data octets.Octets, start usize) usize {
+    var at = start
+    while at < data.Len() && isGap(data.At(at)) {
+        at += 1
+    }
+    at
+}
+
+fn isGap(code u64) bool {
+    isBlank(code) || code == 13 || code == 10
+}
+
+struct word {
+    set String
+    data octets.Octets
+    end usize
+}
+
+// Reads a word that starts here: a set of characters, a letter for how it was
+// written, and the bytes.
+fn wordAt(data octets.Octets, start usize) Option<word> {
+    if !data.Holds(octets.FromText("=?"), start) return .None
+    const first = data.Find(63, start + 2) else {
+        return .None
+    }
+    const second = data.Find(63, first + 1) else {
+        return .None
+    }
+    if second != first + 2 return .None
+    const third = data.Find(63, second + 1) else {
+        return .None
+    }
+    if third + 1 >= data.Len() || data.At(third + 1) != 61 return .None
+    var set = wordsIn(data, start + 2, first)
+    // A language may stand behind the name.
+    const cut = octets.FromText(set)
+    match cut.Find(42, 0) {
+        Some(sign): {
+            set = wordsIn(cut, 0, sign)
+        }
+        None: {}
+    }
+    const inner = data.Part(second + 1, third)
+    const bytes = unpacked(inner, smallOf(data.At(first + 1))) else {
+        return .None
+    }
+    .Some(word { set = set data = bytes end = third + 2 })
+}
+
+fn unpacked(inner octets.Octets, letter u64) Option<octets.Octets> {
+    if inner.Find(32, 0).IsSome() return .None
+    if letter == 98 return .Some(DecodeBase64(inner))
+    if letter != 113 return .None
+    var out = octets.New()
+    var at usize = 0
+    while at < inner.Len() {
+        const code = inner.At(at)
+        match escapeAt(inner, at) {
+            Some(byte): {
+                out.Push(byte)
+                at += 3
+            }
+            None: {
+                out.Push(32 if code == 95 else code)
+                at += 1
+            }
+        }
+    }
+    .Some(out)
+}
+
+// Reads `=C3` as a byte.
+fn escapeAt(data octets.Octets, at usize) Option<u64> {
+    if at + 3 > data.Len() || data.At(at) != 61 return .None
+    const high = digitOf(data.At(at + 1)) else {
+        return .None
+    }
+    const low = digitOf(data.At(at + 2)) else {
+        return .None
+    }
+    .Some(high * 16 + low)
+}
+
+fn digitOf(code u64) Option<u64> {
+    if code >= 48 && code <= 57 return .Some(code - 48)
+    const small = smallOf(code)
+    if small >= 97 && small <= 102 return .Some(small - 87)
+    .None
+}
+
+// Tells that words can stand in a header as they are.
+fn isPlain(value String) bool {
+    const data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code < 32 || code > 126 return false
+        at += 1
+    }
+    data.FindPart(octets.FromText("=?"), 0).IsNone()
+}
+
+// Turns words with letters that are not ASCII into words of ASCII. Others stay
+// as they are.
+fn EncodeWords(value String) String {
+    if isPlain(value) return text.Copy(value)
+    const data = octets.FromText(value)
+    const isShort = countOdd(data) * 3 < data.Len()
+    var out = ""
+    var at usize = 0
+    while at < data.Len() {
+        const end = pieceEnd(data, at, isShort)
+        if out != "" {
+            out += " "
+        }
+        out += encodedWord(data.Part(at, end), isShort)
+        at = end
+    }
+    out
+}
+
+fn countOdd(data octets.Octets) usize {
+    var out usize = 0
+    var at usize = 0
+    while at < data.Len() {
+        if !isSafe(data.At(at)) {
+            out += 1
+        }
+        at += 1
+    }
+    out
+}
+
+// Tells which signs may stand for themselves in such a word, also in a name.
+fn isSafe(code u64) bool {
+    const isDigit = code >= 48 && code <= 57
+    const small = smallOf(code)
+    const isLetter = small >= 97 && small <= 122
+    isDigit || isLetter || code == 45 || code == 46 || code == 32
+}
+
+// Finds how many bytes fit into a word, which has 75 signs at most, without
+// cutting a letter.
+fn pieceEnd(data octets.Octets, start usize, isShort bool) usize {
+    // The name, the signs around it and the end take twelve.
+    const room usize = 60
+    var used usize = 0
+    var at = start
+    while at < data.Len() {
+        var next = at + 1
+        while next < data.Len() && data.At(next) / 64 == 2 {
+            next += 1
+        }
+        var size = next - at
+        if isShort && !isSafe(data.At(at)) {
+            size = size * 3
+        }
+        const isFull = isShort && used + size > room
+        if isFull || (!isShort && used + size > 45) return at
+        used += size
+        at = next
+    }
+    at
+}
+
+fn encodedWord(data octets.Octets, isShort bool) String {
+    if !isShort return "=?UTF-8?B?" + basex.Encode(data, .Base64) + "?="
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 32 {
+            out.Push(95)
+        } else {
+            if isSafe(code) {
+                out.Push(code)
+            } else {
+                addEscape(&out, code)
+            }
+        }
+        at += 1
+    }
+    "=?UTF-8?Q?" + wordsOf(out) + "?="
+}
+
+fn addEscape(&out octets.Octets, code u64) void {
+    out.Push(61)
+    out.Push(signOf(code / 16))
+    out.Push(signOf(code % 16))
+}
+
+fn signOf(digit u64) u64 {
+    if digit < 10 return digit + 48
+    digit + 55
+}

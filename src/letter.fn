@@ -1,0 +1,324 @@
+package mime
+
+import datetime
+import octets
+import rand
+import std.text
+import vec
+
+// A file that goes with a message.
+struct Attachment {
+    // Holds the name for the reader.
+    Name String
+    // Holds the type, such as `application/pdf`.
+    Type String
+    // Holds the contents.
+    Data octets.Octets
+    // Holds an id, by which the web page of the message shows the file as
+    // `cid:id`. When it is empty, the file is one to save.
+    Id String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Attachment {
+        Attachment {
+            Name = text.Copy(self.Name)
+            Type = text.Copy(self.Type)
+            Data = self.Data.Copy()
+            Id = text.Copy(self.Id)
+        }
+    }
+}
+
+// Makes a file to save.
+fn NewAttachment(
+    name String,
+    type String,
+    data octets.Octets
+) Attachment {
+    Attachment {
+        Name = text.Copy(name)
+        Type = text.Copy(type)
+        Data = data.Copy()
+        Id = ""
+    }
+}
+
+// A message to send.
+struct Letter {
+    // Holds who sends it.
+    From Address
+    // Holds who gets it.
+    To vec.Vec<Address>
+    // Holds who gets it too, for all to see.
+    Cc vec.Vec<Address>
+    // Holds who gets it without the others knowing. It is not in the message,
+    // but `Recipients` has it.
+    Bcc vec.Vec<Address>
+    // Holds where answers go, if not to the sender.
+    ReplyTo vec.Vec<Address>
+    // Holds the subject.
+    Subject String
+    // Holds the words, or nothing.
+    Text String
+    // Holds the same as a web page, or nothing.
+    Html String
+    // Holds the files.
+    Attachments vec.Vec<Attachment>
+    // Holds more headers. Their values are written as people read them.
+    Headers Headers
+    // Holds when it was written, or nothing for now.
+    Date Option<datetime.Stamp>
+    // Holds its id without the angle brackets, or nothing to make one.
+    Id String
+
+    // Returns the addresses of all who get it, each once.
+    fn Recipients(self) vec.Vec<String> {
+        var out = vec.New<String>()
+        addMails(&out, self.To)
+        addMails(&out, self.Cc)
+        addMails(&out, self.Bcc)
+        out
+    }
+
+    // Returns the message as it goes on its way, in lines of ASCII. Fails when
+    // an address or a header holds what it must not.
+    fn Write(self) Result<octets.Octets, String> {
+        const fault = letterFault(self)
+        if fault != "" return .Err(fault)
+        var top = NewHeaders()
+        top.Add("Date", dateOf(self))
+        top.Add("From", self.From.Text())
+        addAddresses(&top, "Reply-To", self.ReplyTo)
+        addAddresses(&top, "To", self.To)
+        addAddresses(&top, "Cc", self.Cc)
+        const id = idOf(self) else reason {
+            return .Err(reason)
+        }
+        top.Add("Message-ID", "<" + id + ">")
+        if self.Subject != "" {
+            top.Add("Subject", EncodeWords(self.Subject))
+        }
+        self.Headers.Each(fn(one Header) void capture(&top) {
+            top.Add(one.Name, EncodeWords(one.Value))
+        })
+        top.Add("MIME-Version", "1.0")
+        var out = octets.New()
+        addList(&out, top)
+        // The headers that describe the contents come right behind.
+        out.Add(bodyOf(self))
+        .Ok(out)
+    }
+}
+
+// Makes a message without words. Set them, and all else, afterwards.
+fn NewLetter(from Address, subject String) Letter {
+    Letter {
+        From = from.Copy()
+        To = vec.New<Address>()
+        Cc = vec.New<Address>()
+        Bcc = vec.New<Address>()
+        ReplyTo = vec.New<Address>()
+        Subject = text.Copy(subject)
+        Text = ""
+        Html = ""
+        Attachments = vec.New<Attachment>()
+        Headers = NewHeaders()
+        Date = .None
+        Id = ""
+    }
+}
+
+fn addMails(&out vec.Vec<String>, from vec.Vec<Address>) void {
+    from.Each(fn(at usize, one Address) void capture(&out) {
+        if !hasWord(out, one.Mail) {
+            out.Push(text.Copy(one.Mail))
+        }
+    })
+}
+
+fn hasWord(words vec.Vec<String>, word String) bool {
+    var out = false
+    words.Each(fn(at usize, one String) void capture(&out, word) {
+        out = out || text.Equal(one, word)
+    })
+    out
+}
+
+fn addAddresses(
+    &top Headers,
+    name String,
+    from vec.Vec<Address>
+) void {
+    if from.IsEmpty() return
+    var out = ""
+    from.Each(fn(at usize, one Address) void capture(&out) {
+        if at > 0 {
+            out += ", "
+        }
+        out += one.Text()
+    })
+    top.Add(name, out)
+}
+
+fn dateOf(letter Letter) String {
+    match letter.Date {
+        Some(stamp): datetime.Mail(stamp)
+        None: datetime.Mail(datetime.Now())
+    }
+}
+
+fn idOf(letter Letter) Result<String, String> {
+    if letter.Id != "" return .Ok(text.Copy(letter.Id))
+    const source = rand.FromSystem() else reason {
+        return .Err(reason)
+    }
+    var random = source
+    var out = octets.New()
+    out.PushBig(random.Next(), 8)
+    out.PushBig(random.Next(), 8)
+    const mail = octets.FromText(letter.From.Mail)
+    const sign = mail.Find(64, 0) else {
+        return .Err("the sender has no address")
+    }
+    .Ok(out.Hex() + wordsIn(mail, sign, mail.Len()))
+}
+
+// Tells what is wrong with an address, or nothing.
+fn mailFault(mail String) String {
+    const data = octets.FromText(mail)
+    const sign = data.Find(64, 0) else {
+        return "an address has no @"
+    }
+    if sign == 0 || sign + 1 == data.Len() return "an address is not whole"
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code <= 32 || code == 127 || code == 60 || code == 62 {
+            return "an address holds a sign that it must not"
+        }
+        if code > 127 return "an address holds letters that are not ASCII"
+        at += 1
+    }
+    ""
+}
+
+fn hasBreak(words String) bool {
+    const data = octets.FromText(words)
+    const isBroken = data.Find(10, 0).IsSome() || data.Find(13, 0).IsSome()
+    isBroken || data.Find(0, 0).IsSome()
+}
+
+fn letterFault(letter Letter) String {
+    var all = vec.New<Address>()
+    all.Push(letter.From.Copy())
+    addCopies(&all, letter.To)
+    addCopies(&all, letter.Cc)
+    addCopies(&all, letter.Bcc)
+    addCopies(&all, letter.ReplyTo)
+    var out = firstFault(all)
+    if hasBreak(letter.Subject) {
+        out = "the subject holds the end of a line"
+    }
+    if letter.Id != "" && mailFault(letter.Id) != "" {
+        out = "the id is not usable"
+    }
+    letter.Headers.Each(fn(one Header) void capture(&out) {
+        if !isName(one.Name) || hasBreak(one.Value) {
+            out = "a header holds what it must not"
+        }
+    })
+    letter.Attachments.Each(fn(at usize, one Attachment) void capture(&out) {
+        const isOdd = hasBreak(one.Name) || hasBreak(one.Id)
+        if isOdd || hasBreak(one.Type) || !isPlain(one.Type) {
+            out = "an attachment has a name or a type that it must not have"
+        }
+    })
+    out
+}
+
+fn addressFault(address Address) String {
+    if hasBreak(address.Name) return "a name holds the end of a line"
+    mailFault(address.Mail)
+}
+
+fn addCopies(&out vec.Vec<Address>, from vec.Vec<Address>) void {
+    from.Each(fn(at usize, one Address) void capture(&out) {
+        out.Push(one.Copy())
+    })
+}
+
+fn firstFault(all vec.Vec<Address>) String {
+    var out = ""
+    all.Each(fn(at usize, one Address) void capture(&out) {
+        if out == "" {
+            out = addressFault(one)
+        }
+    })
+    out
+}
+
+fn isName(name String) bool {
+    const data = octets.FromText(name)
+    if data.IsEmpty() return false
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code <= 32 || code > 126 || code == 58 return false
+        at += 1
+    }
+    true
+}
+
+// Adds headers and the empty line behind them.
+fn addHeaders(&out octets.Octets, headers Headers) void {
+    addList(&out, headers)
+    out.AddText("\r\n")
+}
+
+fn addList(&out octets.Octets, headers Headers) void {
+    headers.Each(fn(one Header) void capture(&out) {
+        addFolded(&out, one.Name + ": " + one.Value)
+    })
+}
+
+// Adds a header in lines of 78 signs, as far as its blanks allow.
+fn addFolded(&out octets.Octets, words String) void {
+    const data = octets.FromText(words)
+    var start usize = 0
+    // The first blank stands behind the name, where no line may end.
+    var from = pastName(data)
+    while data.Len() - start > 78 {
+        const cut = cutAt(data, start, from) else {
+            break
+        }
+        out.AddPart(data, start, cut)
+        out.AddText("\r\n")
+        start = cut
+        from = cut + 1
+    }
+    out.AddPart(data, start, data.Len())
+    out.AddText("\r\n")
+}
+
+fn pastName(data octets.Octets) usize {
+    const blank = data.Find(32, 0) else {
+        return data.Len()
+    }
+    blank + 1
+}
+
+// Finds the last blank within the room of a line, or else the first one.
+// What comes behind it must not look empty.
+fn cutAt(data octets.Octets, start usize, from usize) Option<usize> {
+    var out Option<usize> = .None
+    var at = from
+    while at + 1 < data.Len() {
+        const isCut = data.At(at) == 32 && data.At(at + 1) != 32
+        if at > start + 78 && out.IsSome() return out
+        if isCut {
+            out = .Some(at)
+        }
+        at += 1
+    }
+    out
+}

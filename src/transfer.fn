@@ -1,0 +1,155 @@
+package mime
+
+import basex
+import octets
+
+// Reads base64 as letters carry it: in lines, and with signs that do not
+// belong to it left out.
+fn DecodeBase64(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var bits u64 = 0
+    var count u64 = 0
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        at += 1
+        const value = sixBits(code) else {
+            if code == 61 {
+                // Bytes behind the end start anew.
+                bits = 0
+                count = 0
+            }
+            continue
+        }
+        bits = bits * 64 + value
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.Push((bits >> count) % 256)
+            bits = bits % 256
+        }
+    }
+    out
+}
+
+fn sixBits(code u64) Option<u64> {
+    if code >= 65 && code <= 90 return .Some(code - 65)
+    if code >= 97 && code <= 122 return .Some(code - 71)
+    if code >= 48 && code <= 57 return .Some(code + 4)
+    if code == 43 || code == 45 return .Some(62)
+    if code == 47 || code == 95 return .Some(63)
+    .None
+}
+
+// Writes base64 in lines of 76 signs.
+fn EncodeBase64(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        var end = data.Len()
+        if end - at > 57 {
+            end = at + 57
+        }
+        out.AddText(basex.Encode(data.Part(at, end), .Base64))
+        out.AddText("\r\n")
+        at = end
+    }
+    out
+}
+
+// Reads quoted-printable, where `=C3` stands for a byte and `=` at the end of
+// a line joins it with the next one.
+fn DecodeQuoted(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const line = lineAt(data, at)
+        var end = line.end
+        // Blanks at the end were added on the way.
+        while end > at && isBlank(data.At(end - 1)) {
+            end -= 1
+        }
+        const isJoined = end > at && data.At(end - 1) == 61
+        if isJoined {
+            end -= 1
+        }
+        addUnquoted(&out, data, at, end)
+        if !isJoined {
+            out.AddPart(data, line.end, line.next)
+        }
+        at = line.next
+    }
+    out
+}
+
+fn addUnquoted(
+    &out octets.Octets,
+    data octets.Octets,
+    start usize,
+    end usize
+) void {
+    var at = start
+    while at < end {
+        const byte = escapeAt(data, at) else {
+            out.Push(data.At(at))
+            at += 1
+            continue
+        }
+        if at + 3 > end {
+            out.Push(data.At(at))
+            at += 1
+            continue
+        }
+        out.Push(byte)
+        at += 3
+    }
+}
+
+// Writes quoted-printable, with lines of 76 signs at most.
+fn EncodeQuoted(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const line = lineAt(data, at)
+        quoteLine(&out, data, at, line.end)
+        if line.next > line.end {
+            out.AddText("\r\n")
+        }
+        at = line.next
+    }
+    out
+}
+
+fn quoteLine(
+    &out octets.Octets,
+    data octets.Octets,
+    start usize,
+    end usize
+) void {
+    var used usize = 0
+    var at = start
+    while at < end {
+        const code = data.At(at)
+        const isLast = at + 1 == end
+        const isOpen = isPrinted(code) || (isBlank(code) && !isLast)
+        var size usize = 3
+        if isOpen {
+            size = 1
+        }
+        if used + size > 75 {
+            out.AddText("=\r\n")
+            used = 0
+        }
+        if isOpen {
+            out.Push(code)
+        } else {
+            addEscape(&out, code)
+        }
+        used += size
+        at += 1
+    }
+}
+
+fn isPrinted(code u64) bool {
+    code > 32 && code < 127 && code != 61
+}

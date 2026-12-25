@@ -1,0 +1,224 @@
+package mime
+
+import charset
+import octets
+import std.text
+import vec
+
+// A message, or a part of one.
+struct Part {
+    // Holds the lines at the top.
+    Headers Headers
+    // Holds the contents, already unpacked. It is empty when there are parts.
+    Data octets.Octets
+    // Holds the parts within, in order.
+    Parts vec.Vec<Part>
+    // Holds the type that counts, which depends on where the part stands.
+    type String
+
+    // Returns the type of the contents in small letters, such as
+    // `text/plain`.
+    fn Type(self) String {
+        text.Copy(self.type)
+    }
+
+    // Returns the contents as words, for types that start with `text/`.
+    fn Text(self) Option<String> {
+        if !text.StartsWith(self.type, "text/") return .None
+        const set = self.field("Content-Type").Get("charset")
+        const mark = charset.Sniff(self.Data) else {
+            return .Some(decoded(self.Data, set))
+        }
+        // The mark tells more than the header, and is no letter.
+        const rest = self.Data.Part(mark.Size, self.Data.Len())
+        .Some(lettersOf(rest, mark.Charset))
+    }
+
+    // Returns the name of the file, or nothing. It is only a hint: never use
+    // it as a path.
+    fn FileName(self) String {
+        const name = self.field("Content-Disposition").Get("filename")
+        if name != "" return name
+        self.field("Content-Type").Get("name")
+    }
+
+    // Tells that the part is a file for the reader, and not to be shown.
+    fn IsAttachment(self) bool {
+        const field = self.field("Content-Disposition")
+        const place = text.Copy(field.Value)
+        if place == "attachment" return true
+        place != "inline" && self.FileName() != ""
+    }
+
+    // Returns the id by which a web page in the message names the part, or
+    // nothing.
+    fn Id(self) String {
+        const raw = self.Headers.Raw("Content-ID") else {
+            return ""
+        }
+        const data = octets.FromText(raw)
+        const size = data.Len()
+        if size < 2 || data.At(0) != 60 return raw
+        wordsIn(data, 1, size - 1)
+    }
+
+    fn field(self, name String) Field {
+        const raw = self.Headers.Raw(name) else {
+            return NewField("")
+        }
+        ParseField(raw)
+    }
+
+    // Calls a function for each part that has no parts itself, in order.
+    fn EachLeaf(self, visit fn(Part) void) void {
+        if self.Parts.IsEmpty() {
+            visit(self)
+            return
+        }
+        self.Parts.Each(fn(at usize, one Part) void capture(visit) {
+            one.EachLeaf(visit)
+        })
+    }
+
+    // Returns the words to show in a type, such as `text/plain` or
+    // `text/html`, or nothing when the message has none.
+    fn Find(self, type String) Option<String> {
+        var out Option<String> = .None
+        self.EachLeaf(fn(one Part) void capture(&out, type) {
+            const isIt = text.Equal(one.type, type) && !one.IsAttachment()
+            if isIt && out.IsNone() {
+                out = one.Text()
+            }
+        })
+        out
+    }
+
+    // Counts the files.
+    fn CountAttachments(self) usize {
+        var out usize = 0
+        self.EachLeaf(fn(one Part) void capture(&out) {
+            if one.IsAttachment() {
+                out += 1
+            }
+        })
+        out
+    }
+}
+
+// Reads a message. It never fails, for mail has all kinds of mistakes: what it
+// cannot understand stays as it is.
+fn Read(data octets.Octets) Part {
+    readPart(data, "text/plain", 0)
+}
+
+fn readPart(data octets.Octets, usual String, depth i32) Part {
+    const top = readTop(data, 0)
+    const top { headers body } = top
+    const rest = data.Part(body, data.Len())
+    const raw = headers.Raw("Content-Type")
+    var kind = NewField(usual)
+    match raw {
+        Some(words): {
+            kind = ParseField(words)
+        }
+        None: {}
+    }
+    // A type without its second half is no type.
+    if !text.Contains(kind.Value, "/") {
+        kind = NewField("text/plain")
+    }
+    var parts = vec.New<Part>()
+    if depth < 20 {
+        parts = partsOf(rest, kind, depth)
+    }
+    var contents = octets.New()
+    if parts.IsEmpty() {
+        contents = unwrapped($rest, headers.Get("Content-Transfer-Encoding"))
+    }
+    Part {
+        Headers = headers
+        Data = contents
+        Parts = parts
+        type = text.Copy(kind.Value)
+    }
+}
+
+fn unwrapped($data octets.Octets, way String) octets.Octets {
+    const name = lower(trimmedText(way))
+    if name == "base64" return DecodeBase64(data)
+    if name == "quoted-printable" return DecodeQuoted(data)
+    data
+}
+
+fn partsOf(data octets.Octets, kind Field, depth i32) vec.Vec<Part> {
+    var out = vec.New<Part>()
+    if kind.Value == "message/rfc822" {
+        out.Push(readPart(data, "text/plain", depth + 1))
+        return out
+    }
+    const sign = kind.Get("boundary")
+    if !text.StartsWith(kind.Value, "multipart/") || sign == "" return out
+    var usual = "text/plain"
+    if kind.Value == "multipart/digest" {
+        usual = "message/rfc822"
+    }
+    const wanted = octets.FromText("--" + sign)
+    var start Option<usize> = .None
+    var at usize = 0
+    while at < data.Len() {
+        const line = lineAt(data, at)
+        const mark = markOf(data, at, line.end, wanted)
+        if mark > 0 {
+            match start {
+                Some(from): out.Push(cutPart(data, from, at, usual, depth))
+                None: {}
+            }
+            start = .Some(line.next)
+            if mark == 2 return out
+        }
+        at = line.next
+    }
+    // The end is missing, so the last part goes on until here.
+    match start {
+        Some(from): {
+            if from < data.Len() {
+                out.Push(readPart(data.Part(from, at), usual, depth + 1))
+            }
+        }
+        None: {}
+    }
+    out
+}
+
+// The end of the line before a mark belongs to the mark.
+fn cutPart(
+    data octets.Octets,
+    start usize,
+    mark usize,
+    usual String,
+    depth i32
+) Part {
+    var end = mark
+    if end > start && data.At(end - 1) == 10 {
+        end -= 1
+    }
+    if end > start && data.At(end - 1) == 13 {
+        end -= 1
+    }
+    readPart(data.Part(start, end), usual, depth + 1)
+}
+
+// Returns 1 for a line that starts a part, 2 for the one behind the last part,
+// and 0 for others.
+fn markOf(
+    data octets.Octets,
+    start usize,
+    end usize,
+    wanted octets.Octets
+) u64 {
+    if start + wanted.Len() > end || !data.Holds(wanted, start) return 0
+    const rest = trimmed(data, start + wanted.Len(), end)
+    if rest.IsEmpty() return 1
+    if rest.Len() == 2 && rest.Big(0, 2) == 11565 return 2
+    0
+}

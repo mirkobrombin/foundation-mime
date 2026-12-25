@@ -1,0 +1,236 @@
+package mime
+
+import charset
+import octets
+import std.text
+import vec
+
+// One line at the top of a message.
+struct Header {
+    // Holds the name, such as `Subject`. Capital letters do not matter.
+    Name String
+    // Holds the value as it was sent, in one line.
+    Value String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Header {
+        Header { Name = text.Copy(self.Name) Value = text.Copy(self.Value) }
+    }
+}
+
+// The lines at the top of a message or of a part, in order.
+struct Headers {
+    list vec.Vec<Header>
+
+    // Counts them.
+    fn Len(self) usize {
+        self.list.Len()
+    }
+
+    // Returns another one with the same contents.
+    fn Copy(self) Headers {
+        var out = NewHeaders()
+        self.list.Each(fn(at usize, one Header) void capture(&out) {
+            out.list.Push(one.Copy())
+        })
+        out
+    }
+
+    // Returns the value of the first one with a name, as it was sent.
+    fn Raw(self, name String) Option<String> {
+        const wanted = lower(name)
+        var out Option<String> = .None
+        self.list.Each(fn(at usize, one Header) void capture(&out, wanted) {
+            if out.IsNone() && lower(one.Name) == wanted {
+                out = .Some(text.Copy(one.Value))
+            }
+        })
+        out
+    }
+
+    // Returns the value of the first one with a name for people to read, or
+    // nothing. Letters that are not ASCII have been turned into words of ASCII
+    // for the way, and are letters again here.
+    fn Get(self, name String) String {
+        const raw = self.Raw(name) else {
+            return ""
+        }
+        DecodeWords(raw)
+    }
+
+    // Returns the addresses of a line, such as `To`.
+    fn Addresses(self, name String) vec.Vec<Address> {
+        const raw = self.Raw(name) else {
+            return vec.New<Address>()
+        }
+        ParseAddresses(raw)
+    }
+
+    // Adds one at the end. The value is written as it is, so use
+    // `EncodeWords` for letters that are not ASCII.
+    fn Add(&self, name String, value String) void {
+        self.list.Push(Header {
+            Name = text.Copy(name)
+            Value = text.Copy(value)
+        })
+    }
+
+    // Removes all with a name.
+    fn Remove(&self, name String) void {
+        const wanted = lower(name)
+        var left = vec.New<Header>()
+        self.list.Each(fn(at usize, one Header) void capture(&left, wanted) {
+            if lower(one.Name) != wanted {
+                left.Push(one.Copy())
+            }
+        })
+        self.list = left
+    }
+
+    // Calls a function for each one, in order.
+    fn Each(self, visit fn(Header) void) void {
+        self.list.Each(fn(at usize, one Header) void capture(visit) {
+            visit(one)
+        })
+    }
+}
+
+// Makes an empty list.
+fn NewHeaders() Headers {
+    Headers { list = vec.New<Header>() }
+}
+
+fn lower(words String) String {
+    const data = octets.FromText(words)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        out.Push(smallOf(data.At(at)))
+        at += 1
+    }
+    const made = out.Text() else {
+        return text.Copy(words)
+    }
+    made
+}
+
+fn smallOf(code u64) u64 {
+    if code >= 65 && code <= 90 return code + 32
+    code
+}
+
+// Reads bytes that should be words. When they are not UTF-8 they are most
+// likely the old letters of Western Europe.
+fn wordsOf(data octets.Octets) String {
+    const words = data.Text() else {
+        const old = charset.Find("latin1") else {
+            return data.Hex()
+        }
+        return lettersOf(data, old)
+    }
+    words
+}
+
+fn lettersOf(data octets.Octets, set charset.Charset) String {
+    const read = charset.Decode(data, set)
+    const charset.Decoded { Text Faults } = read
+    Text
+}
+
+fn wordsIn(data octets.Octets, start usize, end usize) String {
+    wordsOf(data.Part(start, end))
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || code == 9
+}
+
+// Returns a part of bytes without the blanks around it.
+fn trimmed(data octets.Octets, start usize, end usize) octets.Octets {
+    var from = start
+    var to = end
+    while from < to && isBlank(data.At(from)) {
+        from += 1
+    }
+    while to > from && isBlank(data.At(to - 1)) {
+        to -= 1
+    }
+    data.Part(from, to)
+}
+
+fn trimmedText(words String) String {
+    const data = octets.FromText(words)
+    wordsOf(trimmed(data, 0, data.Len()))
+}
+
+// Where a line ends, and where the next one starts.
+struct line {
+    end usize
+    next usize
+}
+
+// Finds the end of a line. Both ways to end one are in use.
+fn lineAt(data octets.Octets, start usize) line {
+    const sign = data.Find(10, start) else {
+        return line { end = data.Len() next = data.Len() }
+    }
+    if sign > start && data.At(sign - 1) == 13 {
+        return line { end = sign - 1 next = sign + 1 }
+    }
+    line { end = sign next = sign + 1 }
+}
+
+// The headers of a message, and where its body starts.
+struct top {
+    headers Headers
+    body usize
+}
+
+fn readTop(data octets.Octets, start usize) top {
+    var headers = NewHeaders()
+    var name = ""
+    var value = octets.New()
+    var at = start
+    while at < data.Len() {
+        const line = lineAt(data, at)
+        if line.end == at {
+            at = line.next
+            break
+        }
+        if isBlank(data.At(at)) {
+            // The line before goes on.
+            value.AddPart(data, at, line.end)
+            at = line.next
+            continue
+        }
+        const colon = nameEnd(data, at, line.end) else {
+            // This is no header any more, so the body starts here.
+            break
+        }
+        addHeader(&headers, name, value)
+        name = wordsOf(trimmed(data, at, colon))
+        value = data.Part(colon + 1, line.end)
+        at = line.next
+    }
+    addHeader(&headers, name, value)
+    top { headers = headers body = at }
+}
+
+fn nameEnd(data octets.Octets, start usize, end usize) Option<usize> {
+    const colon = data.Find(58, start) else {
+        return .None
+    }
+    if colon >= end || colon == start return .None
+    const name = trimmed(data, start, colon)
+    var at usize = 0
+    while at < name.Len() {
+        if name.At(at) <= 32 || name.At(at) > 126 return .None
+        at += 1
+    }
+    .Some(colon)
+}
+
+fn addHeader(&headers Headers, name String, value octets.Octets) void {
+    if name == "" return
+    headers.Add(name, wordsOf(trimmed(value, 0, value.Len())))
+}
