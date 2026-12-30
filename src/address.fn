@@ -104,7 +104,9 @@ struct addressReader {
             const words = self.quoted(34)
             self.add(words)
             const end = self.at
-            self.raw.AddPart(self.data, start, end)
+            var raw = replace self.raw with octets.New()
+            raw.AddPart(self.data, start, end)
+            self.raw = raw
             return
         }
         if code == 40 {
